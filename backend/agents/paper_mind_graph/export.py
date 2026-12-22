@@ -6,11 +6,25 @@ Export mind graphs to various formats (JSON, Markdown, Mermaid, HTML).
 
 from typing import List, Dict, Any, Optional, Set
 from pathlib import Path
+import html as html_lib
 import json
+import textwrap
 
 from .schema import (
     MindGraph, GraphNode, GraphEdge, NodeType, EdgeType
 )
+
+
+def _shorten(text: str, width: int) -> str:
+    """Cut a label at a word, so that it stays readable."""
+    return textwrap.shorten(text, width, placeholder="...")
+
+
+def _by_importance(nodes: List[GraphNode]) -> List[GraphNode]:
+    """Main claims in order, then the paper's own points, then prior work."""
+    return sorted(nodes, key=lambda n: (
+        n.properties.get("main_claim") or 1000, n.properties.get("origin") == "prior_work"
+    ))
 
 
 # ============================================================================
@@ -74,6 +88,29 @@ class MarkdownExporter:
             md += "## Abstract\n\n"
             md += f"{graph.metadata.abstract}\n\n"
         
+        # The argument: question, answer and evidence
+        questions = graph.get_nodes_by_type(NodeType.QUESTION)
+        if questions:
+            md += f"## Research Question\n\n{questions[0].description}\n\n"
+        
+        points = _by_importance([n for n in graph.nodes.values()
+                                 if n.type in (NodeType.CLAIM, NodeType.RESULT)])
+        main = [n for n in points if n.properties.get("main_claim")]
+        if main:
+            md += "## Main Claims\n\n"
+            for number, claim in enumerate(main, 1):
+                md += f"### {number}. {claim.title}\n\n{claim.description}\n\n"
+                md += self._evidence(claim)
+                md += self._argument(graph, claim)
+        others = [n for n in points if not n.properties.get("main_claim")]
+        if others:
+            md += "## Other Claims and Results\n\n"
+            for node in others:
+                prior = " *(prior work)*" if node.properties.get("origin") == "prior_work" else ""
+                pages = ", ".join(str(p) for p in node.origin_pages)
+                md += f"- **{node.title}**{prior} (p.{pages}): {node.description}\n"
+            md += "\n"
+        
         # Table of Contents (Sections)
         md += "## Contents\n\n"
         for section in graph.sections:
@@ -117,6 +154,14 @@ class MarkdownExporter:
                         md += f"- {result}\n"
                     md += "\n"
         
+        for heading, kind in (("Datasets", NodeType.DATASET),
+                              ("Limitations", NodeType.LIMITATION),
+                              ("Future Work", NodeType.FUTURE_WORK)):
+            nodes = graph.get_nodes_by_type(kind)
+            if nodes:
+                md += f"## {heading}\n\n"
+                md += "".join(f"- **{n.title}**: {n.description}\n" for n in nodes) + "\n"
+        
         # Figures
         if graph.figures:
             md += "## Figures\n\n"
@@ -133,6 +178,25 @@ class MarkdownExporter:
         
         return md
     
+    @staticmethod
+    def _evidence(node: GraphNode) -> str:
+        """The paper's own sentences behind a node."""
+        quotes = [f"> {' '.join(e['quote'].split())} (p.{e['page']})"
+                  for e in node.properties.get("evidence", [])]
+        return "\n>\n".join(quotes) + "\n\n" if quotes else ""
+    
+    @staticmethod
+    def _argument(graph: MindGraph, node: GraphNode) -> str:
+        """What supports, causes or limits a claim."""
+        phrases = {
+            EdgeType.SUPPORTS: "Supported by", EdgeType.CAUSES: "Caused by",
+            EdgeType.CONTRADICTS: "Contradicted by", EdgeType.LIMITS: "Limited by",
+        }
+        lines = [f"- {phrases[e.type]}: {graph.nodes[e.source_id].title}"
+                 for e in graph.get_edges_to(node.id)
+                 if e.type in phrases and e.source_id in graph.nodes]
+        return "\n".join(sorted(lines)) + "\n\n" if lines else ""
+    
     def export_outline(self, graph: MindGraph) -> str:
         """Export a simple outline."""
         md = f"# {graph.metadata.title}\n\n"
@@ -147,9 +211,9 @@ class MarkdownExporter:
             
             # Find concepts in this section
             for edge in graph.get_edges_from(section.id):
-                if edge.type == EdgeType.DEFINES:
+                if edge.type in (EdgeType.DEFINES, EdgeType.STATES):
                     target = graph.get_node(edge.target_id)
-                    if target and target.type == NodeType.CONCEPT:
+                    if target:
                         md += f"    - {target.title}: {target.description[:80]}...\n"
         
         return md
@@ -167,8 +231,27 @@ class MermaidExporter:
         mermaid = "mindmap\n"
 
         # Escape and validate root title
-        root_title = self._escape(graph.metadata.title[:40]) or "Paper"
+        root_title = self._escape(_shorten(graph.metadata.title, 60)) or "Paper"
         mermaid += f"  root(({root_title}))\n"
+
+        # Main claims, each with what backs it
+        main = [n for n in _by_importance(list(graph.nodes.values()))
+                if n.properties.get("main_claim")]
+        if main:
+            backing = (EdgeType.SUPPORTS, EdgeType.CAUSES, EdgeType.LIMITS, EdgeType.CONTRADICTS)
+            for claim in main:
+                mermaid += f"    {self._escape(_shorten(claim.title, 80))}\n"
+                sources = [graph.get_node(e.source_id) for e in graph.get_edges_to(claim.id)
+                           if e.type in backing]
+                for node in [n for n in sources if n and n not in main][:5]:
+                    mermaid += f"      {self._escape(_shorten(node.title, 70))}\n"
+            for heading, kind in (("Methods", NodeType.METHOD), ("Concepts", NodeType.CONCEPT)):
+                nodes = _by_importance(graph.get_nodes_by_type(kind))[:8]
+                if nodes:
+                    mermaid += f"    {heading}\n"
+                    for node in nodes:
+                        mermaid += f"      {self._escape(_shorten(node.title, 60))}\n"
+            return mermaid
 
         # Add top-level sections
         for section in graph.sections:
@@ -200,17 +283,29 @@ class MermaidExporter:
     ) -> str:
         """Export as Mermaid flowchart."""
         if node_types is None:
-            node_types = [NodeType.CONCEPT, NodeType.METHOD, NodeType.EXPERIMENT]
+            node_types = [NodeType.QUESTION, NodeType.CLAIM, NodeType.RESULT,
+                          NodeType.LIMITATION, NodeType.CONCEPT, NodeType.METHOD,
+                          NodeType.EXPERIMENT, NodeType.DATASET]
 
         mermaid = f"flowchart {direction}\n"
 
         # Filter nodes and limit count
-        nodes = [n for n in graph.nodes.values() if n.type in node_types][:max_nodes]
+        nodes = [n for n in graph.nodes.values() if n.type in node_types]
+        if len(nodes) > max_nodes:
+            # Keep the main claims, then whatever is connected the most
+            links = {n.id: 0 for n in nodes}
+            for edge in graph.edges.values():
+                if edge.source_id in links and edge.target_id in links:
+                    links[edge.source_id] += 1
+                    links[edge.target_id] += 1
+            nodes.sort(key=lambda n: (n.type != NodeType.QUESTION,
+                                      not n.properties.get("main_claim"), -links[n.id]))
+            nodes = nodes[:max_nodes]
         node_ids = {n.id for n in nodes}
 
         # Add nodes with styling
         for node in nodes:
-            label = self._escape(node.title[:20])
+            label = self._escape(_shorten(node.title, 60))
             if not label:
                 label = "Node"
             node_id = self._sanitize_id(node.id)
@@ -239,6 +334,13 @@ class MermaidExporter:
         mermaid += "\n    classDef concept fill:#e1f5fe\n"
         mermaid += "    classDef method fill:#fff3e0\n"
         mermaid += "    classDef experiment fill:#e8f5e9\n"
+
+        for kind, colour in (("claim", "#f3e5f5"), ("result", "#e0f2f1"),
+                             ("question", "#fff9c4"), ("limitation", "#ffebee")):
+            members = [self._sanitize_id(n.id) for n in nodes if n.type.value == kind]
+            if members:
+                mermaid += f"    classDef {kind} fill:{colour}\n"
+                mermaid += f"    class {','.join(members)} {kind}\n"
 
         # Apply classes
         concepts = [self._sanitize_id(n.id) for n in nodes if n.type == NodeType.CONCEPT]
@@ -310,15 +412,17 @@ class MermaidExporter:
         escaped = escaped.replace("(", "").replace(")", "")
         escaped = escaped.replace("[", "").replace("]", "")
         escaped = escaped.replace("{", "").replace("}", "")
-        escaped = escaped.replace("<", "").replace(">", "")
+        # Look-alikes for < and >, which matter in numbers
+        escaped = escaped.replace("<", "\uff1c").replace(">", "\uff1e")
         # Remove other Mermaid-breaking characters
         escaped = escaped.replace("|", "-").replace("#", "").replace("&", "and")
         escaped = escaped.replace("`", "'").replace("\\", "/")
         escaped = escaped.replace(";", ",")
         # Replace multiple spaces with single space
         escaped = re.sub(r'\s+', ' ', escaped)
-        # Remove any non-ASCII characters that might cause issues
-        escaped = re.sub(r'[^\x20-\x7E]', '', escaped)
+        # Plain dashes and no control characters; symbols such as ± and σ stay
+        escaped = re.sub(r'[\u2010-\u2015\u2212]', '-', escaped)
+        escaped = "".join(c for c in escaped if c.isprintable())
         # Trim whitespace
         escaped = escaped.strip()
         # Ensure we don't have empty result
@@ -344,9 +448,11 @@ class HTMLExporter:
         for node in graph.nodes.values():
             nodes_data.append({
                 "id": node.id,
-                "label": node.title[:30],
+                "label": _shorten(node.title, 60),
                 "type": node.type.value,
-                "description": node.description[:200]
+                "description": node.description,
+                "quote": node.properties.get("quote", ""),
+                "pages": node.origin_pages
             })
         
         edges_data = []
@@ -357,10 +463,17 @@ class HTMLExporter:
                 "type": edge.type.value
             })
         
+        title = html_lib.escape(graph.metadata.title)
+        # "</script>" inside a string would end the script
+        nodes_json, edges_json = (
+            json.dumps(data).replace("</", "<\\/") for data in (nodes_data, edges_data)
+        )
+        
         html = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>{graph.metadata.title}</title>
+    <meta charset="utf-8">
+    <title>{title}</title>
     <script src="https://d3js.org/d3.v7.min.js"></script>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 0; padding: 20px; }}
@@ -369,24 +482,29 @@ class HTMLExporter:
         .node circle {{ stroke: #fff; stroke-width: 2px; }}
         .node text {{ font-size: 10px; }}
         .link {{ stroke: #999; stroke-opacity: 0.6; }}
-        #info {{ padding: 10px; background: #f5f5f5; margin-top: 10px; }}
+        #info {{ white-space: pre-wrap; padding: 10px; background: #f5f5f5; margin-top: 10px; }}
         .node-concept circle {{ fill: #4CAF50; }}
         .node-method circle {{ fill: #2196F3; }}
         .node-experiment circle {{ fill: #FF9800; }}
         .node-section circle {{ fill: #9C27B0; }}
         .node-figure circle {{ fill: #E91E63; }}
         .node-table circle {{ fill: #00BCD4; }}
+        .node-question circle {{ fill: #FBC02D; }}
+        .node-claim circle {{ fill: #673AB7; }}
+        .node-result circle {{ fill: #009688; }}
+        .node-limitation circle {{ fill: #795548; }}
+        .node-dataset circle {{ fill: #607D8B; }}
         .node-paper circle {{ fill: #F44336; }}
     </style>
 </head>
 <body>
-    <h1>{graph.metadata.title}</h1>
+    <h1>{title}</h1>
     <div id="graph"></div>
     <div id="info">Click a node to see details</div>
     
     <script>
-        const nodes = {json.dumps(nodes_data)};
-        const links = {json.dumps(edges_data)};
+        const nodes = {nodes_json};
+        const links = {edges_json};
         
         const width = document.getElementById('graph').clientWidth;
         const height = 600;
@@ -426,9 +544,9 @@ class HTMLExporter:
             .text(d => d.label);
         
         node.on('click', (event, d) => {{
-            document.getElementById('info').innerHTML = 
-                '<strong>' + d.label + '</strong> (' + d.type + ')<br>' +
-                d.description;
+            document.getElementById('info').textContent =
+                d.label + ' (' + d.type + ')\\n' + d.description +
+                (d.quote ? '\\n\\n“' + d.quote + '” (p.' + d.pages.join(', ') + ')' : '');
         }});
         
         simulation.on('tick', () => {{
@@ -515,7 +633,7 @@ class GraphExporter:
             raise ValueError(f"Unknown format: {format}")
         
         if output_path:
-            Path(output_path).write_text(content)
+            Path(output_path).write_text(content, encoding="utf-8")
         
         return content
     
@@ -528,25 +646,25 @@ class GraphExporter:
         
         # JSON
         (output_path / f"{paper_id}.json").write_text(
-            self.export("json")
+            self.export("json"), encoding="utf-8"
         )
         
         # Markdown
         (output_path / f"{paper_id}.md").write_text(
-            self.export("markdown")
+            self.export("markdown"), encoding="utf-8"
         )
         
         # Mermaid
         (output_path / f"{paper_id}_mindmap.mermaid").write_text(
-            self.export("mermaid-mindmap")
+            self.export("mermaid-mindmap"), encoding="utf-8"
         )
         (output_path / f"{paper_id}_flowchart.mermaid").write_text(
-            self.export("mermaid-flowchart")
+            self.export("mermaid-flowchart"), encoding="utf-8"
         )
         
         # HTML
         (output_path / f"{paper_id}.html").write_text(
-            self.export("html")
+            self.export("html"), encoding="utf-8"
         )
         
         print(f"Exported to {output_dir}/")

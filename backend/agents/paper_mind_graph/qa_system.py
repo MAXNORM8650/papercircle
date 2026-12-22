@@ -147,7 +147,9 @@ class GraphRetriever:
     def _index_nodes(self):
         """Index node descriptions for retrieval."""
         for node_id, node in self.graph.nodes.items():
-            if node.type in [NodeType.CONCEPT, NodeType.METHOD, NodeType.EXPERIMENT]:
+            if node.type in [NodeType.QUESTION, NodeType.CLAIM, NodeType.RESULT,
+                             NodeType.CONCEPT, NodeType.METHOD, NodeType.EXPERIMENT,
+                             NodeType.DATASET, NodeType.LIMITATION, NodeType.FUTURE_WORK]:
                 text = f"{node.title}: {node.description}"
                 self.store.add(
                     id=f"node_{node_id}",
@@ -210,6 +212,8 @@ class GraphRetriever:
                 if node_id and node_id in self.graph.nodes:
                     seen_nodes.add(node_id)
         
+        found_nodes = set(seen_nodes)
+        
         # Expand with graph context
         if include_graph_context:
             expanded_nodes = set()
@@ -219,7 +223,12 @@ class GraphRetriever:
             seen_nodes.update(expanded_nodes)
         
         # Build node list
-        for node_id in seen_nodes:
+        content = {NodeType.CLAIM, NodeType.RESULT, NodeType.LIMITATION, NodeType.CONCEPT,
+                   NodeType.METHOD, NodeType.EXPERIMENT, NodeType.DATASET}
+        for node_id in sorted(
+            (n for n in seen_nodes if n in self.graph.nodes),
+            key=lambda n: (n not in found_nodes, self.graph.nodes[n].type not in content, n)
+        ):
             node = self.graph.get_node(node_id)
             if node:
                 retrieved_nodes.append({
@@ -324,20 +333,20 @@ Always cite specific parts of the context. Be precise and accurate."""
     def ask(
         self,
         question: str,
-        top_k: int = 5
+        top_k: Optional[int] = None
     ) -> QAResponse:
         """
         Answer a question about the paper.
         
         Args:
             question: User's question
-            top_k: Number of chunks to retrieve
+            top_k: Number of items to retrieve (default: the configured top_k)
             
         Returns:
             QAResponse with answer and supporting evidence
         """
         # Retrieve context
-        context = self.retriever.retrieve(question, top_k=top_k)
+        context = self.retriever.retrieve(question, top_k=top_k or self.config["top_k"])
         
         # Build prompt
         prompt = self._build_prompt(question, context)
@@ -379,22 +388,23 @@ Always cite specific parts of the context. Be precise and accurate."""
                 sec_node = self.graph.get_node(chunk["section_id"])
                 if sec_node:
                     section = f" (from {sec_node.title})"
-            prompt += f"[Chunk {chunk['id']}{section}, pages {chunk['page_span']}]:\n{chunk['text'][:500]}\n\n"
+            prompt += f"[Chunk {chunk['id']}{section}, pages {chunk['page_span']}]:\n{chunk['text'][:1500]}\n\n"
         
         prompt += """---
 
-**Relevant Concepts (from Graph):**
+**Relevant Claims, Results and Concepts (from Graph):**
 
 """
-        for node in context["nodes"]:
-            prompt += f"- **{node['title']}** ({node['type']}): {node['description'][:200]}\n"
+        # What was found directly comes first, so the cut drops only distant neighbours
+        for node in context["nodes"][:30]:
+            prompt += f"- **{node['title']}** ({node['type']}): {node['description'][:300]}\n"
         
         prompt += """---
 
 **Graph Relationships:**
 
 """
-        for edge in context["edges"][:10]:
+        for edge in context["edges"][:20]:
             source = self.graph.get_node(edge["source"])
             target = self.graph.get_node(edge["target"])
             if source and target:

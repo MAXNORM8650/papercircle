@@ -32,6 +32,8 @@ class NodeType(str, Enum):
     LIMITATION = "limitation" # Limitations mentioned
     FUTURE_WORK = "future_work"  # Future directions
     REFERENCE = "reference"   # Cited papers
+    QUESTION = "question"     # The question the paper sets out to answer
+    CLAIM = "claim"           # An assertion or explanation the paper argues for
 
 
 class EdgeType(str, Enum):
@@ -58,6 +60,10 @@ class EdgeType(str, Enum):
     SUPPORTS = "supports"         # Result supports Concept
     CONTRADICTS = "contradicts"   # Result contradicts prior work
     CITES = "cites"               # Paper cites Reference
+    CAUSES = "causes"             # Claim/Concept is a cause of another
+    ANSWERS = "answers"           # Claim answers the research Question
+    LIMITS = "limits"             # Limitation restricts a Claim/Result/Method
+    STATES = "states"             # Section states a Claim/Result/Limitation
     
     # Relationship edges
     RELATED_TO = "related_to"     # General relationship
@@ -379,6 +385,9 @@ class MindGraph:
     modified_at: Optional[str] = None
     version: str = "1.0"
     
+    # What the builder read, kept, dropped and failed on
+    build_report: Dict[str, Any] = field(default_factory=dict)
+    
     def add_node(self, node: GraphNode) -> str:
         """Add a node to the graph."""
         self.nodes[node.id] = node
@@ -459,7 +468,8 @@ class MindGraph:
             "edges": {k: v.to_dict() for k, v in self.edges.items()},
             "created_at": self.created_at,
             "modified_at": self.modified_at,
-            "version": self.version
+            "version": self.version,
+            "build_report": self.build_report
         }
     
     def to_json(self, indent: int = 2) -> str:
@@ -474,7 +484,12 @@ class MindGraph:
             metadata=PaperMetadata(**d["metadata"])
         )
         # Load sections, figures, etc.
-        graph.sections = [Section(**s) for s in d.get("sections", [])]
+        def locations(item: Dict) -> List[SourceLocation]:
+            return [SourceLocation.from_dict(loc) for loc in item.get("source_locations") or []]
+        
+        graph.sections = [
+            Section(**{**s, "source_locations": locations(s)}) for s in d.get("sections", [])
+        ]
         graph.figures = [Figure(**f) for f in d.get("figures", [])]
         graph.tables = [Table(**t) for t in d.get("tables", [])]
         graph.equations = [Equation(**e) for e in d.get("equations", [])]
@@ -486,7 +501,8 @@ class MindGraph:
                 text=c["text"],
                 source_type=c["source_type"],
                 section_id=c.get("section_id"),
-                page_span=tuple(c.get("page_span", (0, 0)))
+                page_span=tuple(c.get("page_span", (0, 0))),
+                source_locations=locations(c)
             )
             graph.chunks.append(chunk)
         
@@ -499,6 +515,7 @@ class MindGraph:
         graph.created_at = d.get("created_at", graph.created_at)
         graph.modified_at = d.get("modified_at")
         graph.version = d.get("version", "1.0")
+        graph.build_report = d.get("build_report") or {}
         
         return graph
 

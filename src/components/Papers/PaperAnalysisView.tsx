@@ -6,6 +6,7 @@ import {
   Lightbulb,
   Wrench,
   FlaskConical,
+  Quote,
   Image,
   Table,
   MessageSquare,
@@ -179,7 +180,7 @@ interface Analysis {
   created_at: string;
 }
 
-type Tab = 'summary' | 'mindmap' | 'flowchart' | 'concepts' | 'methods' | 'experiments' | 'graph' | 'qa';
+type Tab = 'summary' | 'mindmap' | 'flowchart' | 'claims' | 'concepts' | 'methods' | 'experiments' | 'graph' | 'qa';
 
 const API_BASE = API_BASE_URL;
 
@@ -568,6 +569,73 @@ export function PaperAnalysisView({
     URL.revokeObjectURL(url);
   };
 
+  const renderClaims = () => {
+    if (!analysis?.analysis_data?.nodes) return null;
+
+    const nodes: any[] = Object.values(analysis.analysis_data.nodes);
+    const edges: any[] = Object.values(analysis.analysis_data.edges || {});
+    const titles = new Map(nodes.map((node) => [node.id, node.title]));
+    const researchQuestion = nodes.find((node) => node.type === 'question');
+    const claims = nodes
+      .filter((node) => node.type === 'claim' || node.properties?.main_claim)
+      .sort((a, b) =>
+        (a.properties?.main_claim || Infinity) > (b.properties?.main_claim || Infinity) ? 1 : -1
+      );
+
+    const linked = (id: string, type: string) =>
+      edges
+        .filter((edge) => edge.type === type && edge.target_id === id && titles.has(edge.source_id))
+        .map((edge) => titles.get(edge.source_id));
+
+    return (
+      <div className="space-y-4">
+        {researchQuestion && (
+          <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
+            <p className="text-sm text-gray-600">Research question</p>
+            <h3 className="text-lg font-semibold text-gray-900">{researchQuestion.description}</h3>
+          </div>
+        )}
+        <h3 className="text-lg font-semibold text-gray-900">Claims ({claims.length})</h3>
+        {claims.length === 0 && (
+          <p className="text-gray-600 text-sm">
+            No claims in this analysis. Analyses made before claims were added need to be run again.
+          </p>
+        )}
+        <div className="grid gap-4">
+          {claims.map((claim) => (
+            <div key={claim.id} className="bg-purple-50 rounded-lg p-4 border border-purple-200">
+              <h4 className="font-semibold text-purple-900 mb-2">{claim.title}</h4>
+              <p className="text-gray-700 text-sm mb-2">{claim.description}</p>
+              {claim.properties?.quote && (
+                <blockquote className="border-l-2 border-purple-300 pl-3 text-sm text-gray-600 mb-2">
+                  {claim.properties.quote}
+                </blockquote>
+              )}
+              {[
+                ['Supported by', 'supports'],
+                ['Caused by', 'causes'],
+                ['Contradicted by', 'contradicts'],
+                ['Limited by', 'limits']
+              ].map(([label, type]) => {
+                const names = linked(claim.id, type);
+                return names.length > 0 && (
+                  <p key={type} className="text-sm text-gray-700">
+                    <span className="font-medium text-purple-800">{label}:</span> {names.join('; ')}
+                  </p>
+                );
+              })}
+              {claim.origin_pages?.length > 0 && (
+                <span className="text-xs text-purple-600">
+                  Pages: {claim.origin_pages.join(', ')}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
   const renderConcepts = () => {
     if (!analysis?.analysis_data?.nodes) return null;
 
@@ -903,6 +971,16 @@ export function PaperAnalysisView({
             Flowchart
           </button>
           <button
+            onClick={() => setActiveTab('claims')}
+            className={`px-6 py-3 text-sm font-medium whitespace-nowrap ${activeTab === 'claims'
+              ? 'border-b-2 border-blue-500 text-blue-600'
+              : 'text-gray-600 hover:text-gray-900'
+              }`}
+          >
+            <Quote className="w-4 h-4 inline mr-2" />
+            Claims
+          </button>
+          <button
             onClick={() => setActiveTab('concepts')}
             className={`px-6 py-3 text-sm font-medium whitespace-nowrap ${activeTab === 'concepts'
               ? 'border-b-2 border-blue-500 text-blue-600'
@@ -977,6 +1055,7 @@ export function PaperAnalysisView({
           </div>
         )}
 
+        {activeTab === 'claims' && analysis && renderClaims()}
         {activeTab === 'concepts' && analysis && renderConcepts()}
         {activeTab === 'methods' && analysis && renderMethods()}
         {activeTab === 'experiments' && analysis && renderExperiments()}

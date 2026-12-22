@@ -130,7 +130,7 @@ class CoverageReport:
 |----------|----------|
 | Figures | {self.linked_figures}/{self.total_figures} |
 | Tables | {self.linked_tables}/{self.total_tables} |
-| Sections with Concepts | {self.sections_with_concepts}/{self.total_sections} |
+| Sections | {self.sections_with_concepts}/{self.total_sections} |
 | Equations | {self.linked_equations}/{self.total_equations} |
 
 **Nodes:** {self.auto_nodes} auto-generated, {self.verified_nodes} human-verified
@@ -186,6 +186,13 @@ class CoverageReport:
 # ============================================================================
 # Coverage Checker
 # ============================================================================
+
+# Nodes that hold what the paper says, as opposed to its structure
+CONTENT_TYPES = {
+    NodeType.CONCEPT, NodeType.METHOD, NodeType.EXPERIMENT, NodeType.DATASET,
+    NodeType.CLAIM, NodeType.RESULT, NodeType.LIMITATION, NodeType.FUTURE_WORK
+}
+
 
 class CoverageChecker:
     """
@@ -294,18 +301,21 @@ class CoverageChecker:
             report.tables.append(item)
     
     def _check_sections(self, report: CoverageReport):
-        """Check section coverage (do they have concepts?)."""
-        report.total_sections = len(self.graph.sections)
+        """Check section coverage (does the graph hold anything they say?)."""
+        # A heading directly followed by a subheading has no text to cover
+        with_text = {c.section_id for c in self.graph.chunks if c.source_type == "body"}
+        sections = [s for s in self.graph.sections if s.id in with_text]
+        report.total_sections = len(sections)
         
-        for section in self.graph.sections:
-            # Find concepts defined in this section
+        for section in sections:
+            # Find what was taken from this section
             edges_from = self.graph.get_edges_from(section.id)
             concepts = []
             
             for edge in edges_from:
-                if edge.type == EdgeType.DEFINES:
+                if edge.type in [EdgeType.DEFINES, EdgeType.STATES]:
                     target_node = self.graph.get_node(edge.target_id)
-                    if target_node and target_node.type == NodeType.CONCEPT:
+                    if target_node and target_node.type in CONTENT_TYPES:
                         concepts.append(target_node.title)
             
             if concepts:
@@ -314,7 +324,7 @@ class CoverageChecker:
             else:
                 # Some sections might not have concepts (e.g., References)
                 if any(kw in section.title.lower() for kw in 
-                       ["reference", "appendix", "acknowledgment", "supplement"]):
+                       ["reference", "bibliography", "acknowledgment", "acknowledgement", "contents"]):
                     status = CoverageStatus.FULLY_LINKED
                     report.sections_with_concepts += 1
                 else:
@@ -329,8 +339,8 @@ class CoverageChecker:
             )
             
             if status == CoverageStatus.UNLINKED:
-                item.issues.append("No concepts extracted from this section")
-                item.suggestions.append("Review section for key concepts")
+                item.issues.append("Nothing extracted from this section")
+                item.suggestions.append("Review section for claims, methods and concepts")
             
             report.sections.append(item)
     
@@ -386,9 +396,22 @@ class CoverageChecker:
             report.critical_issues.append("No tables are linked to results/methods")
         
         if report.sections_with_concepts == 0 and report.total_sections > 0:
-            report.critical_issues.append("No concepts extracted from any section")
+            report.critical_issues.append("Nothing extracted from any section")
         
         # Warnings
+        build = self.graph.build_report
+        if build.get("windows_failed"):
+            report.critical_issues.append(
+                f"{build['windows_failed']} of {build['windows']} parts of the paper "
+                "could not be fully read"
+            )
+        report.warnings.extend(build.get("errors", []))
+        if build.get("dropped"):
+            report.warnings.append(
+                f"{len(build['dropped'])} of {build['items_proposed']} extracted items were "
+                "left out because the paper does not contain their quote"
+            )
+        
         coverage = report.get_coverage_score()
         if coverage < 50:
             report.warnings.append(f"Low overall coverage ({coverage}%)")
@@ -399,7 +422,7 @@ class CoverageChecker:
         # Check for isolated nodes (no edges)
         isolated = []
         for node_id, node in self.graph.nodes.items():
-            if node.type in [NodeType.CONCEPT, NodeType.METHOD]:
+            if node.type in CONTENT_TYPES:
                 edges_from = self.graph.get_edges_from(node_id)
                 edges_to = self.graph.get_edges_to(node_id)
                 if not edges_from and not edges_to:
