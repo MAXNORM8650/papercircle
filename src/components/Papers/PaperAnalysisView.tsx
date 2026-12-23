@@ -725,6 +725,29 @@ export function PaperAnalysisView({
                   className="max-h-[28rem] max-w-full"
                 />
                 <p className="text-gray-700 text-sm mt-2">{figure.caption}</p>
+                {figure.properties?.figure_note && (
+                  <div className="mt-3 bg-amber-50 border border-amber-200 rounded p-3 text-sm text-gray-700">
+                    <p className="font-medium text-amber-900">
+                      Read from the picture by AI. Values are approximate and not checked.
+                    </p>
+                    <p className="mt-1">{figure.properties.figure_note.shows}</p>
+                    {figure.properties.figure_note.axes?.length > 0 && (
+                      <p className="mt-1">Axes: {figure.properties.figure_note.axes.join('; ')}</p>
+                    )}
+                    {figure.properties.figure_note.readings?.length > 0 && (
+                      <ul className="list-disc pl-5 mt-1">
+                        {figure.properties.figure_note.readings.map((reading: any, i: number) => (
+                          <li key={i}>{reading.what}: {reading.value}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {figure.properties.figure_note.unreadable && (
+                      <p className="mt-1 text-gray-600">
+                        Could not be read: {figure.properties.figure_note.unreadable}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {statements.length > 0 && (
                   <div className="mt-2 text-sm text-gray-700">
                     <p className="font-medium">Statements that refer to it</p>

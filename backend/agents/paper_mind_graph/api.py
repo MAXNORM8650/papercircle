@@ -56,6 +56,7 @@ class Config:
     extract_methods: bool = True
     extract_experiments: bool = True
     link_figures: bool = True
+    read_figures: bool = True  # needs a model that sees images; skipped if it does not
 
     # Q&A settings
     top_k_retrieval: int = 5
@@ -73,6 +74,7 @@ class Config:
             "extract_methods": self.extract_methods,
             "extract_experiments": self.extract_experiments,
             "link_figures": self.link_figures,
+            "read_figures": self.read_figures,
             "top_k": self.top_k_retrieval
         }
 
@@ -320,7 +322,8 @@ class PaperMindGraph:
         """Get all figures in the paper."""
         return [
             {"id": f.id, "label": f.label, "caption": f.caption, "page": f.page,
-             "image_path": f.image_path}
+             "image_path": f.image_path,
+             "note": self.graph.nodes[f.id].properties.get("figure_note")}
             for f in self.graph.figures
         ]
     

@@ -9,7 +9,7 @@ import fitz
 import pytest
 
 from paper_mind_graph.evidence import SourceIndex, contains_number
-from paper_mind_graph.graph_builder import ModelOutputError, check_item, parse_json_object
+from paper_mind_graph.graph_builder import GraphBuilder, ModelOutputError, check_item, parse_json_object
 from paper_mind_graph.ingestion import IngestionPipeline, PDFParser
 from paper_mind_graph.schema import EdgeType, MindGraph, NodeType, create_edge, create_node
 
@@ -70,6 +70,36 @@ def test_figure_picture_is_cut_out(graph):
     assert abs(x0 - 150) < 6 and abs(y0 - 470) < 6 and abs(x1 - 400) < 6 and abs(y1 - 600) < 6
     picture = fitz.Pixmap(str(graph.cache_dir / figure.image_path))
     assert picture.width > 600 and picture.height > 300
+
+
+class ScriptedModel:
+    """Answers the image test and the figure question with fixed text."""
+
+    def __init__(self, sees):
+        self.sees = sees
+
+    def ask(self, prompt, schema, image=None):
+        assert image.startswith(b"\x89PNG")
+        if "number" in schema["properties"]:
+            return {"number": str(self.code) if self.sees else "12"}
+        return {"shows": "A box.", "axes": [], "readings": [{"what": "x"}], "unreadable": ""}
+
+
+@pytest.mark.parametrize("sees", [True, False])
+def test_figure_notes_need_a_model_that_sees(graph, monkeypatch, sees):
+    builder = GraphBuilder({"cache_dir": str(graph.cache_dir)})
+    builder.model, builder.report = ScriptedModel(sees), {"errors": []}
+    builder.model.code = 54321
+    monkeypatch.setattr("paper_mind_graph.graph_builder.random.randint", lambda a, b: 54321)
+    node = graph.nodes[graph.figures[0].id]
+    node.properties.pop("figure_note", None)
+    builder._read_figures(graph, lambda *args: None)
+    note = node.properties.pop("figure_note", None)
+    if sees:
+        assert note["shows"] == "A box." and note["readings"] == []
+        assert "approximate" in note["source"] and not builder.report["errors"]
+    else:
+        assert note is None and "does not see images" in builder.report["errors"][0]
 
 
 def test_quote_must_be_in_the_paper(graph):
