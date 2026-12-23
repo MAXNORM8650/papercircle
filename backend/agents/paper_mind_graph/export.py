@@ -167,6 +167,10 @@ class MarkdownExporter:
             md += "## Figures\n\n"
             for fig in graph.figures:
                 md += f"- **{fig.label}** (p.{fig.page}): {fig.caption[:100]}...\n"
+                node = graph.nodes.get(fig.id)
+                note = node.properties.get("figure_note") if node else None
+                if note:
+                    md += f"  - *{note['source'].capitalize()}:* {note['shows']}\n"
             md += "\n"
         
         # Tables

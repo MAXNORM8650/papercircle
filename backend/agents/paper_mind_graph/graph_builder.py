@@ -12,17 +12,23 @@ that answer it, their causes, and the results, methods and data behind them.
              main claims.
 4. Link    - the model connects the items; code connects them to the figures,
              tables and equations their sentences refer to.
+5. Look    - a model that can see describes each figure. These notes are
+             approximate, so they stay apart from the checked quotes and numbers.
 
 What was dropped, and every piece that could not be read, is recorded in
 graph.build_report.
 """
 
+import base64
 import json
+import os
+import random
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+import fitz  # PyMuPDF
 import litellm
 
 from .evidence import Match, SourceIndex, alnum, contains_number
@@ -45,6 +51,8 @@ DEFAULT_CONFIG = {
     "extract_methods": True,
     "extract_experiments": True,
     "link_figures": True,
+    "read_figures": True,
+    "cache_dir": "./paper_cache",  # where the figures' pictures are
 }
 
 WINDOW_CHARS = 9000     # one reading step; fits an 8k context with its answer
@@ -188,6 +196,20 @@ Rules: use only links the statements themselves justify, not mere shared topics.
 Answer with JSON only: {{"links": [{{"from": "id", "relation": "supports", "to": "id", "why": "short reason"}}]}}"""
 
 
+NUMBER_PROMPT = "Which number does the picture show? Answer as JSON: {\"number\": \"...\"}"
+
+FIGURE_PROMPT = """This is a figure from a research paper. Describe only what you can see in it.
+
+Answer as JSON:
+- "shows": one to three sentences on what the figure shows and its main pattern
+- "axes": each axis with its unit and range, copied as printed; [] if it is not a plot
+- "readings": up to 12 values that carry the main pattern, each with "what" (panel, series and
+  position) and "value" (approximate, with its unit); [] if it is not a plot
+- "unreadable": what is too small, hidden or ambiguous to read; "" if nothing is
+
+Do not guess what symbols mean, and do not explain why the pattern appears."""
+
+
 # The shape of each answer. The limits matter: without them a model that starts
 # to repeat itself fills its whole output
 def _array(items: Dict, limit: int) -> Dict:
@@ -209,6 +231,9 @@ READ_SCHEMA = _object(items=_array(_object(
 ), 12))
 COMBINE_SCHEMA = _object(question=_TEXT, main_claims=_array(_TEXT, MAX_MAIN_CLAIMS))
 DUPLICATES_SCHEMA = _object(duplicates=_array({"type": "integer"}, MAX_PAIRS))
+NUMBER_SCHEMA = _object(number=_TEXT)
+FIGURE_SCHEMA = _object(shows=_TEXT, axes=_array(_TEXT, 12),
+                        readings=_array(_object(what=_TEXT, value=_TEXT), 12), unreadable=_TEXT)
 
 
 def link_schema(limit: int) -> Dict:
@@ -244,16 +269,21 @@ class ModelClient:
             self.settings["reasoning_effort"] = config["reasoning_effort"]
             self.settings["allowed_openai_params"] = ["reasoning_effort"]
 
-    def ask(self, prompt: str, schema: Dict) -> Dict[str, Any]:
+    def ask(self, prompt: str, schema: Dict, image: Optional[bytes] = None) -> Dict[str, Any]:
         """
-        One question, one JSON object.
+        One question, with a PNG image if given; one JSON object.
 
         Raises:
             ModelOutputError: the answer was cut off or is not a JSON object
             Exception: whatever the provider raises (unreachable, bad key…)
         """
+        content: Any = prompt
+        if image:
+            url = "data:image/png;base64," + base64.b64encode(image).decode()
+            content = [{"type": "image_url", "image_url": {"url": url}},
+                       {"type": "text", "text": prompt}]
         response = litellm.completion(
-            messages=[{"role": "user", "content": prompt}],
+            messages=[{"role": "user", "content": content}],
             temperature=0,
             response_format={
                 "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}
@@ -264,6 +294,37 @@ class ModelClient:
         if choice.finish_reason == "length":
             raise ModelOutputError("the answer was cut off at the length limit")
         return parse_json_object(choice.message.content or "")
+
+
+def sees_images(model: ModelClient) -> bool:
+    """
+    Whether the model really sees pictures: it has to read a random number.
+    Some servers drop images without an error, and the model then makes things up.
+    """
+    number = str(random.randint(10000, 99999))
+    with fitz.open() as doc:
+        page = doc.new_page(width=240, height=90)
+        page.insert_text((40, 60), number, fontsize=48)
+        image = page.get_pixmap(dpi=144).tobytes("png")
+    answer = model.ask(NUMBER_PROMPT, NUMBER_SCHEMA, image)
+    return re.sub(r"\D", "", str(answer.get("number", ""))) == number
+
+
+def clean_note(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A figure note in its fixed form, or None if the model described nothing."""
+    shows = str(raw.get("shows") or "").strip()
+    if not shows:
+        return None
+    return {
+        "shows": shows,
+        "axes": [str(a).strip() for a in raw.get("axes") or [] if str(a).strip()],
+        "readings": [
+            {"what": str(r["what"]).strip(), "value": str(r["value"]).strip()}
+            for r in raw.get("readings") or []
+            if isinstance(r, dict) and r.get("what") and r.get("value") not in (None, "")
+        ],
+        "unreadable": str(raw.get("unreadable") or "").strip(),
+    }
 
 
 def parse_json_object(text: str) -> Dict[str, Any]:
@@ -416,6 +477,8 @@ class GraphBuilder:
         self._link_items(graph, items, question, main)
         if self.config["link_figures"]:
             self._link_visuals(graph, items)
+        if self.config["read_figures"]:
+            self._read_figures(graph, say)
 
         say("\n✅ Graph construction complete!")
         say(f"   Nodes: {len(graph.nodes)}")
@@ -728,6 +791,45 @@ class GraphBuilder:
                 results = [graph.nodes[n] for n in neighbours
                            if graph.nodes[n].type == NodeType.RESULT]
                 item.node.properties["key_results"] = [r.description for r in results]
+
+    def _read_figures(self, graph: MindGraph, say):
+        """Add a note on what each figure shows, marked as read from the picture."""
+        figures = [f for f in graph.figures if f.image_path]
+        self.report["figures_read"] = 0
+        if not figures:
+            return
+        say("\n🖼️ Looking at the figures...")
+        try:
+            able = sees_images(self.model)
+        except Exception as error:
+            self.report["errors"].append(f"Figures not read, the image test failed: {error}")
+            return
+        if not able:
+            self.report["errors"].append(
+                f"Figures not read: {self.config['model_id']} does not see images"
+            )
+            return
+
+        def look(figure):
+            try:
+                path = os.path.join(self.config["cache_dir"], figure.image_path)
+                with open(path, "rb") as file:
+                    image = file.read()
+                note = clean_note(self.model.ask(FIGURE_PROMPT, FIGURE_SCHEMA, image))
+                return note, "" if note else "the model described nothing"
+            except Exception as error:
+                return None, str(error)
+
+        with ThreadPoolExecutor(WORKERS) as pool:
+            for figure, (note, error) in zip(figures, pool.map(look, figures)):
+                if note is None:
+                    self.report["errors"].append(f"{figure.label} not read: {error}")
+                    continue
+                note["source"] = "read from the figure, approximate"
+                note["model"] = self.config["model_id"]
+                graph.nodes[figure.id].properties["figure_note"] = note
+                self.report["figures_read"] += 1
+        say(f"   Read {self.report['figures_read']} of {len(figures)} figures")
 
     def _link_visuals(self, graph: MindGraph, items: List[Item]):
         """Connect items to the figures, tables and equations their text names."""

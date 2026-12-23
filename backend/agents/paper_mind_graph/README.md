@@ -73,7 +73,7 @@ pmg.export("html", "interactive_graph.html")
    levels and pages, one caption per figure and table, table cells, numbered equations.
    Each figure's picture, plots drawn as vectors included, is cut out of its page and saved as
    `<cache_dir>/figures/<paper_id>/<figure id>.png`. `image_path` is relative to `cache_dir` and
-   is `None` when no picture was found. The model does not look at the pictures. If the cache
+   is `None` when no picture was found. If the cache
    folder is cleared, the paper has to be analyzed again to get them back.
 2. **Read** (`graph_builder.py`) - the model reads the whole paper piece by piece and lists what
    each piece says, with a quote for every item.
@@ -84,6 +84,11 @@ pmg.export("html", "interactive_graph.html")
    main claims that answer it.
 5. **Link** - the model connects claims, causes, evidence and limits. Code connects them to the
    figures, tables and equations their sentences refer to.
+6. **Look** - if the model can see images, it describes each figure from its picture alone. The
+   note is kept in the figure's `figure_note` property, marked as approximate. It is never used
+   as a quote or a checked number. A quick test first makes the model read a random number from
+   an image; if it cannot, the figures are skipped and `build_report` says so. This is one
+   request per figure; `read_figures=False` turns it off.
 
 `graph.build_report` records what was read, dropped, and could not be read. If most of the paper
 cannot be read, building fails with a `GraphBuildError` that says why.
@@ -157,6 +162,7 @@ config = Config(
     extract_methods=True,
     extract_experiments=True,
     link_figures=True,
+    read_figures=True,  # needs a model that sees images
     # Q&A
     top_k_retrieval=5
 )
