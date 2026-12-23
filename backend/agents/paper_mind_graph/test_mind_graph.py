@@ -47,7 +47,9 @@ def graph(tmp_path_factory):
         for x, cell in zip((72, 250), row):
             page.insert_text((x, y), cell, fontsize=9)
     doc.save(path)
-    return IngestionPipeline(str(path.parent)).ingest(str(path))
+    graph = IngestionPipeline(str(path.parent)).ingest(str(path))
+    graph.cache_dir = path.parent
+    return graph
 
 
 def test_parser_finds_the_structure(graph):
@@ -59,6 +61,15 @@ def test_parser_finds_the_structure(graph):
     assert [(f.label, f.page) for f in graph.figures] == [("Figure 1", 1)]
     assert [t.label for t in graph.tables] == ["Table 1"]
     assert "ours | 17.5" in graph.tables[0].content
+
+
+def test_figure_picture_is_cut_out(graph):
+    figure = graph.figures[0]
+    assert graph.nodes[figure.id].image_path == figure.image_path
+    x0, y0, x1, y1 = figure.bbox  # the drawn box, not the text above or the caption
+    assert abs(x0 - 150) < 6 and abs(y0 - 470) < 6 and abs(x1 - 400) < 6 and abs(y1 - 600) < 6
+    picture = fitz.Pixmap(str(graph.cache_dir / figure.image_path))
+    assert picture.width > 600 and picture.height > 300
 
 
 def test_quote_must_be_in_the_paper(graph):

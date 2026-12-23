@@ -170,7 +170,7 @@ class GraphNode:
     # Special fields
     label: str                   # "Figure 3", "Table 1"
     caption: str                 # For figures/tables
-    image_path: str              # Path to figure image
+    image_path: str              # Figure image, relative to cache_dir
     latex: str                   # For equations
 
     # Verification

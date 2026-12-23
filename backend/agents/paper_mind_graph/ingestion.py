@@ -4,6 +4,7 @@ Paper Mind Graph - Ingestion & Parsing Layer
 Handles PDF parsing, structure extraction, and chunking.
 """
 
+import os
 import re
 import hashlib
 from collections import Counter
@@ -34,7 +35,6 @@ def download_pdf(url: str, cache_dir: str = "./paper_cache") -> str:
     Returns:
         Local path to the PDF
     """
-    import os
     os.makedirs(cache_dir, exist_ok=True)
     
     # Generate filename from URL hash
@@ -145,6 +145,10 @@ class Piece:
             return False
         words = [w for w in self.text.split() if re.fullmatch(r"\W*[^\W\d_]{2,}\W*", w)]
         return len(words) >= 10 and len(words) / len(self.rows) >= 4
+
+
+FIGURE_DPI = 200  # sharp enough to read tick labels
+LABEL_GAP = 10    # points between a picture and its axis labels
 
 
 class PDFParser:
@@ -472,6 +476,8 @@ class PDFParser:
                         key=lambda side: self._gap(caption, side[0]), default=[]
                     )
                     if region:
+                        if "graphic" in kinds:  # a figure had claimed the table's rows
+                            region = self._up_to_gap(region)
                         break
             for piece in region:
                 piece.kind = "graphic" if key[0] == "figure" else "table"
@@ -481,6 +487,13 @@ class PDFParser:
     @staticmethod
     def _gap(a: Piece, b: Piece) -> float:
         return max(a.bbox[1] - b.bbox[3], b.bbox[1] - a.bbox[3], 0)
+    
+    def _up_to_gap(self, region: List[Piece], widest: float = 15) -> List[Piece]:
+        """The pieces before the first wide vertical gap, where the next figure starts."""
+        for i in range(1, len(region)):
+            if min(self._gap(before, region[i]) for before in region[:i]) > widest:
+                return region[:i]
+        return region
     
     def _neighbours(self, caption: Piece, pieces: List[Piece], above: bool,
                     kinds: tuple = ("text",)) -> List[Piece]:
@@ -658,20 +671,142 @@ class PDFParser:
     def _caption_text(self, piece: Piece) -> str:
         return CAPTION.sub("", piece.text, count=1).strip(" .:|")
     
-    def extract_figures(self) -> List[Figure]:
-        """Extract figures and their captions."""
+    def extract_figures(self, image_dir: Optional[str] = None) -> List[Figure]:
+        """Extract figures and their captions; save their pictures in image_dir."""
         self._layout()
-        return [
-            Figure(
+        areas = self._figure_areas()
+        figures = []
+        for (kind, number), piece in self._captions.items():
+            if kind != "figure":
+                continue
+            area = areas.get((kind, number))
+            figure = Figure(
                 id=f"fig_{number.replace('.', '_')}",
                 label=f"Figure {number}",
                 caption=self._caption_text(piece),
                 page=piece.page,
-                bbox=piece.bbox,
+                bbox=tuple(area) if area else piece.bbox,
                 nearby_text=self._mentions(kind, number)
             )
-            for (kind, number), piece in self._captions.items() if kind == "figure"
-        ]
+            if area and image_dir:
+                os.makedirs(image_dir, exist_ok=True)
+                figure.image_path = os.path.join(image_dir, f"{figure.id}.png")
+                self.doc[piece.page - 1].get_pixmap(clip=area, dpi=FIGURE_DPI).save(figure.image_path)
+            figures.append(figure)
+        return figures
+    
+    def _figure_areas(self) -> Dict[Tuple[str, str], Any]:
+        """Where each figure's picture is on its page. Figures without one are left out."""
+        found = {}
+        by_page: Dict[int, Dict[Tuple[str, str], Piece]] = {}
+        for key, caption in self._captions.items():
+            if key[0] == "figure":
+                by_page.setdefault(caption.page, {})[key] = caption
+        for number, captions in by_page.items():
+            page = self.doc[number - 1]
+            graphics = self._graphics(page)
+            images = [self._fitz.Rect(i["bbox"]) & page.rect for i in page.get_image_info()]
+            pieces = [p for p in self._pieces if p.page == number]
+            areas: Dict[Tuple[str, str], Any] = {}
+            for above in (True, False):  # the picture is normally above its caption
+                missing = {k: c for k, c in captions.items() if k not in areas}
+                spaces = {k: self._free_space(page, c, pieces, graphics, above)
+                          for k, c in missing.items()}
+                claimed: Dict[Tuple[str, str], List[Any]] = {}
+                for box in graphics:
+                    def distance(key):
+                        x0, y0, x1, y1 = missing[key].bbox
+                        aside = max(x0 - box.x1, box.x0 - x1, 0)
+                        return aside > 0, max(y0 - box.y1, box.y0 - y1, 0)
+                    # Shapes can run on invisibly past the frame of their plot, so only
+                    # the part of a box inside the free space counts
+                    taken = list(areas.values())
+                    for key in sorted(spaces, key=distance):
+                        part = box & spaces[key]
+                        if part.is_empty:
+                            continue
+                        if box in images and part.get_area() > 0.9 * box.get_area():
+                            part = box  # an image has exact edges; text only brushes it
+                        elif min(part.width, part.height) <= 8:
+                            continue  # the edge of something else, like a table's last rule
+                        if any(part.intersects(t) for t in taken):
+                            continue
+                        claimed.setdefault(key, []).append(part)
+                        taken.append(part)
+                for key, boxes in claimed.items():
+                    area = self._fitz.Rect(boxes[0])
+                    for box in boxes[1:]:
+                        area |= box
+                    if area.width < 30 or area.height < 20:  # a rule, not a picture
+                        continue
+                    areas[key] = self._with_labels(page, area, spaces[key], pieces)
+            found.update(areas)
+        return found
+    
+    def _graphics(self, page) -> List[Any]:
+        """Boxes of the images and drawings on a page."""
+        images = [self._fitz.Rect(i["bbox"]) for i in page.get_image_info()]
+        boxes = images + list(page.cluster_drawings(x_tolerance=6, y_tolerance=6))
+        boxes = [b & page.rect for b in boxes]
+        return [b for b in boxes if not b.is_empty and max(b.width, b.height) > 8
+                and b.get_area() < 0.85 * page.rect.get_area()]
+    
+    def _free_space(self, page, caption: Piece, pieces: List[Piece], graphics: List[Any],
+                    above: bool):
+        """The part of the page next to a caption that no other text takes up."""
+        x0, y0, x1, y1 = caption.bbox
+        space = self._fitz.Rect(page.rect)
+        others = []
+        for piece in pieces:
+            box = self._fitz.Rect(piece.bbox)
+            inside = any(g.get_area() > 2 * box.get_area() and
+                         (g & box).get_area() > 0.9 * box.get_area() for g in graphics)
+            if piece is caption or piece.kind == "graphic" or self._is_sub_caption(piece) or \
+                    (piece.kind == "text" and not piece.is_prose()):
+                continue
+            if piece.kind in ("caption", "table") or not inside:
+                others.append(box)
+        if above:
+            space.y1 = y0
+            space.y0 = max([b.y1 for b in others if b.y1 <= y0 + 2 and min(x1, b.x1) > max(x0, b.x0)],
+                           default=page.rect.y0)
+        else:
+            space.y0 = y1
+            space.y1 = min([b.y0 for b in others if b.y0 >= y1 - 2 and min(x1, b.x1) > max(x0, b.x0)],
+                           default=page.rect.y1)
+        for box in others:  # text in the next column, or a figure side by side
+            if min(y1, box.y1) - max(y0, box.y0) > 5:
+                if box.x1 <= x0 + 2:
+                    space.x0 = max(space.x0, (box.x1 + x0) / 2)
+                elif box.x0 >= x1 - 2:
+                    space.x1 = min(space.x1, (box.x0 + x1) / 2)
+            if min(space.y1, box.y1) - max(space.y0, box.y0) > 5:
+                if box.x1 <= x0 + 2:
+                    space.x0 = max(space.x0, box.x1)
+                elif box.x0 >= x1 - 2:
+                    space.x1 = min(space.x1, box.x0)
+        return space
+    
+    @staticmethod
+    def _is_sub_caption(piece: Piece) -> bool:
+        return piece.kind == "text" and bool(re.match(r"\(?[a-h]\)\s", piece.text))
+    
+    def _with_labels(self, page, area, space, pieces: List[Piece]):
+        """Grow a picture by the axis labels and panel titles around it."""
+        labels = [self._fitz.Rect(p.bbox) for p in pieces
+                  if p.kind == "graphic" or self._is_sub_caption(p)]
+        labels += [self._fitz.Rect(line["bbox"])
+                   for block in page.get_text("dict")["blocks"] for line in block.get("lines", [])
+                   if line["dir"][0] < 0.95]  # rotated text
+        grown = True
+        while grown:
+            grown = False
+            for label in labels:
+                near = area + (-LABEL_GAP, -LABEL_GAP, LABEL_GAP, LABEL_GAP)
+                if label not in area and near.intersects(label) and (label & space) == label:
+                    area |= label
+                    grown = True
+        return ((area + (-4, -4, 4, 4)) & space) | area
     
     def extract_tables(self) -> List[Table]:
         """Extract tables with their captions and cells."""
@@ -914,15 +1049,16 @@ class IngestionPipeline:
         # Parse PDF
         with PDFParser(pdf_path) as parser:
             metadata = parser.extract_metadata()
+            paper_id = generate_id("paper")
+            if metadata.arxiv_id:
+                paper_id = f"paper_{metadata.arxiv_id.replace('.', '_')}"
             sections = parser.extract_sections()
-            figures = parser.extract_figures()
+            figures = parser.extract_figures(os.path.join(self.cache_dir, "figures", paper_id))
+            for figure in figures:  # saved graphs should not depend on where the cache is
+                if figure.image_path:
+                    figure.image_path = os.path.relpath(figure.image_path, self.cache_dir)
             tables = parser.extract_tables()
             equations = parser.extract_equations()
-        
-        # Generate paper ID
-        paper_id = generate_id("paper")
-        if metadata.arxiv_id:
-            paper_id = f"paper_{metadata.arxiv_id.replace('.', '_')}"
         
         # Create chunks
         chunks = self.chunker.chunk_paper(
@@ -996,6 +1132,7 @@ class IngestionPipeline:
                 description=fig.caption,
                 label=fig.label,
                 caption=fig.caption,
+                image_path=fig.image_path,
                 origin_pages=[fig.page]
             )
             graph.add_node(fig_node)

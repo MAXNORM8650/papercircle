@@ -71,6 +71,10 @@ pmg.export("html", "interactive_graph.html")
 
 1. **Parse** (`ingestion.py`) - reads the PDF's layout: title, abstract, sections with their
    levels and pages, one caption per figure and table, table cells, numbered equations.
+   Each figure's picture, plots drawn as vectors included, is cut out of its page and saved as
+   `<cache_dir>/figures/<paper_id>/<figure id>.png`. `image_path` is relative to `cache_dir` and
+   is `None` when no picture was found. The model does not look at the pictures. If the cache
+   folder is cleared, the paper has to be analyzed again to get them back.
 2. **Read** (`graph_builder.py`) - the model reads the whole paper piece by piece and lists what
    each piece says, with a quote for every item.
 3. **Check** (`evidence.py`) - code looks up every quote in the paper. Items without one are

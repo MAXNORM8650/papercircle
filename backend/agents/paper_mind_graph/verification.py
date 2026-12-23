@@ -263,6 +263,8 @@ class CoverageChecker:
             if status == CoverageStatus.UNLINKED:
                 item.issues.append("No concepts/methods linked to this figure")
                 item.suggestions.append("Consider linking to relevant concepts")
+            if not fig.image_path:
+                item.issues.append("No picture was found for this figure")
             
             report.figures.append(item)
     

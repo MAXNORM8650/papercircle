@@ -180,9 +180,36 @@ interface Analysis {
   created_at: string;
 }
 
-type Tab = 'summary' | 'mindmap' | 'flowchart' | 'claims' | 'concepts' | 'methods' | 'experiments' | 'graph' | 'qa';
+type Tab = 'summary' | 'mindmap' | 'flowchart' | 'claims' | 'figures' | 'concepts' | 'methods' | 'experiments' | 'graph' | 'qa';
 
 const API_BASE = API_BASE_URL;
+
+function FigureImage({ graphId, figure, className }: { graphId: string; figure: any; className: string }) {
+  const [failed, setFailed] = useState(false);
+
+  if (!figure.image_path || failed) {
+    return (
+      <p className="text-sm text-gray-500 italic">
+        {failed
+          ? 'This picture is no longer on the server. Run the analysis again to restore it.'
+          : 'No picture is saved for this figure.'}
+      </p>
+    );
+  }
+
+  const url = `${API_BASE}/analysis/figure/${encodeURIComponent(graphId)}/${encodeURIComponent(figure.id)}`;
+  return (
+    <a href={url} target="_blank" rel="noopener noreferrer" title={`Open ${figure.label}`}>
+      <img
+        src={url}
+        alt={figure.caption || figure.label}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        className={`bg-white border border-gray-200 rounded object-contain ${className}`}
+      />
+    </a>
+  );
+}
 
 export function PaperAnalysisView({
   paperId,
@@ -587,6 +614,22 @@ export function PaperAnalysisView({
         .filter((edge) => edge.type === type && edge.target_id === id && titles.has(edge.source_id))
         .map((edge) => titles.get(edge.source_id));
 
+    // Figures named by the claim itself or by the evidence that supports it
+    const figuresOf = (id: string) => {
+      const sources = new Set([
+        id,
+        ...edges
+          .filter((edge) => edge.type === 'supports' && edge.target_id === id)
+          .map((edge) => edge.source_id)
+      ]);
+      const targets = new Set(
+        edges
+          .filter((edge) => edge.type === 'illustrated_by' && sources.has(edge.source_id))
+          .map((edge) => edge.target_id)
+      );
+      return nodes.filter((node) => node.type === 'figure' && node.image_path && targets.has(node.id));
+    };
+
     return (
       <div className="space-y-4">
         {researchQuestion && (
@@ -624,6 +667,20 @@ export function PaperAnalysisView({
                   </p>
                 );
               })}
+              {figuresOf(claim.id).length > 0 && (
+                <div className="flex flex-wrap gap-4 my-3">
+                  {figuresOf(claim.id).map((figure) => (
+                    <figure key={figure.id} className="max-w-[14rem]">
+                      <FigureImage
+                        graphId={analysis.analysis_data.paper_id}
+                        figure={figure}
+                        className="h-36 w-56"
+                      />
+                      <figcaption className="text-xs text-gray-600 mt-1">{figure.label}</figcaption>
+                    </figure>
+                  ))}
+                </div>
+              )}
               {claim.origin_pages?.length > 0 && (
                 <span className="text-xs text-purple-600">
                   Pages: {claim.origin_pages.join(', ')}
@@ -631,6 +688,59 @@ export function PaperAnalysisView({
               )}
             </div>
           ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderFigures = () => {
+    if (!analysis?.analysis_data?.nodes) return null;
+
+    const nodes: any[] = Object.values(analysis.analysis_data.nodes);
+    const edges: any[] = Object.values(analysis.analysis_data.edges || {});
+    const titles = new Map(nodes.map((node) => [node.id, node.title]));
+    const figures = nodes.filter((node) => node.type === 'figure');
+
+    return (
+      <div className="space-y-4">
+        <h3 className="text-lg font-semibold text-gray-900">Figures ({figures.length})</h3>
+        {figures.length > 0 && figures.every((figure) => !figure.image_path) && (
+          <p className="text-gray-600 text-sm">
+            Analyses made before pictures were saved need to be run again to show them.
+          </p>
+        )}
+        <div className="grid gap-4">
+          {figures.map((figure) => {
+            const statements = edges
+              .filter((edge) =>
+                edge.type === 'illustrated_by' && edge.target_id === figure.id && titles.has(edge.source_id)
+              )
+              .map((edge) => ({ id: edge.source_id, title: titles.get(edge.source_id) }));
+            return (
+              <div key={figure.id} className="bg-gray-50 rounded-lg p-4 border border-gray-200">
+                <h4 className="font-semibold text-gray-900 mb-2">{figure.label}</h4>
+                <FigureImage
+                  graphId={analysis.analysis_data.paper_id}
+                  figure={figure}
+                  className="max-h-[28rem] max-w-full"
+                />
+                <p className="text-gray-700 text-sm mt-2">{figure.caption}</p>
+                {statements.length > 0 && (
+                  <div className="mt-2 text-sm text-gray-700">
+                    <p className="font-medium">Statements that refer to it</p>
+                    <ul className="list-disc pl-5">
+                      {statements.map((statement) => (
+                        <li key={statement.id}>{statement.title}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {figure.origin_pages?.length > 0 && (
+                  <span className="text-xs text-gray-600">Page: {figure.origin_pages.join(', ')}</span>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
     );
@@ -981,6 +1091,16 @@ export function PaperAnalysisView({
             Claims
           </button>
           <button
+            onClick={() => setActiveTab('figures')}
+            className={`px-6 py-3 text-sm font-medium whitespace-nowrap ${activeTab === 'figures'
+              ? 'border-b-2 border-blue-500 text-blue-600'
+              : 'text-gray-600 hover:text-gray-900'
+              }`}
+          >
+            <Image className="w-4 h-4 inline mr-2" />
+            Figures
+          </button>
+          <button
             onClick={() => setActiveTab('concepts')}
             className={`px-6 py-3 text-sm font-medium whitespace-nowrap ${activeTab === 'concepts'
               ? 'border-b-2 border-blue-500 text-blue-600'
@@ -1056,6 +1176,7 @@ export function PaperAnalysisView({
         )}
 
         {activeTab === 'claims' && analysis && renderClaims()}
+        {activeTab === 'figures' && analysis && renderFigures()}
         {activeTab === 'concepts' && analysis && renderConcepts()}
         {activeTab === 'methods' && analysis && renderMethods()}
         {activeTab === 'experiments' && analysis && renderExperiments()}

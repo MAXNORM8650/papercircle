@@ -319,7 +319,8 @@ class PaperMindGraph:
     def get_figures(self) -> List[Dict]:
         """Get all figures in the paper."""
         return [
-            {"id": f.id, "label": f.label, "caption": f.caption, "page": f.page}
+            {"id": f.id, "label": f.label, "caption": f.caption, "page": f.page,
+             "image_path": f.image_path}
             for f in self.graph.figures
         ]
     
