@@ -23,6 +23,7 @@ from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import os
 
 from .schema import MindGraph, NodeType, EdgeType
 from .ingestion import IngestionPipeline, download_pdf
@@ -44,6 +45,7 @@ class Config:
     model_id: str = "ollama_chat/qwen3-coder:30b"
     api_key: Optional[str] = None
     num_ctx: int = 8192
+    reasoning_effort: Optional[str] = None  # "low" keeps thinking models quick
 
     # Processing settings
     cache_dir: str = "./paper_cache"
@@ -66,6 +68,11 @@ class Config:
             "num_ctx": self.num_ctx,
             "cache_dir": self.cache_dir,
             "max_chunk_size": self.max_chunk_size,
+            "reasoning_effort": self.reasoning_effort,
+            "extract_concepts": self.extract_concepts,
+            "extract_methods": self.extract_methods,
+            "extract_experiments": self.extract_experiments,
+            "link_figures": self.link_figures,
             "top_k": self.top_k_retrieval
         }
 
@@ -116,7 +123,7 @@ class PaperMindGraph:
         self.verbose = verbose
         
         # Initialize components
-        self._ingestion = IngestionPipeline(self.config.cache_dir)
+        self._ingestion = IngestionPipeline(self.config.cache_dir, self.config.max_chunk_size)
         self._builder = None
         self._qa = None
         self._verifier = None
@@ -179,15 +186,15 @@ class PaperMindGraph:
     
     def _print_summary(self):
         """Print graph summary."""
-        concepts = len(self.graph.get_nodes_by_type(NodeType.CONCEPT))
-        methods = len(self.graph.get_nodes_by_type(NodeType.METHOD))
-        experiments = len(self.graph.get_nodes_by_type(NodeType.EXPERIMENT))
-        
         print(f"\n📊 Graph Summary:")
         print(f"   Total Nodes: {len(self.graph.nodes)}")
-        print(f"   - Concepts: {concepts}")
-        print(f"   - Methods: {methods}")
-        print(f"   - Experiments: {experiments}")
+        for name, kind in (
+            ("Claims", NodeType.CLAIM), ("Results", NodeType.RESULT),
+            ("Concepts", NodeType.CONCEPT), ("Methods", NodeType.METHOD),
+            ("Experiments", NodeType.EXPERIMENT), ("Datasets", NodeType.DATASET),
+            ("Limitations", NodeType.LIMITATION),
+        ):
+            print(f"   - {name}: {len(self.graph.get_nodes_by_type(kind))}")
         print(f"   Total Edges: {len(self.graph.edges)}")
     
     # ========================================================================
@@ -264,6 +271,30 @@ class PaperMindGraph:
     # Graph Access Methods
     # ========================================================================
     
+    def get_question(self) -> str:
+        """The research question the paper answers ("" if none was found)."""
+        questions = self.graph.get_nodes_by_type(NodeType.QUESTION)
+        return questions[0].description if questions else ""
+    
+    def get_claims(self, main_only: bool = False) -> List[Dict]:
+        """
+        Get the paper's claims and results with the sentences that back them.
+        
+        Args:
+            main_only: Only those that answer the research question
+        """
+        nodes = [n for n in self.graph.nodes.values()
+                 if n.type in (NodeType.CLAIM, NodeType.RESULT)
+                 and (n.properties.get("main_claim") or not main_only)]
+        nodes.sort(key=lambda n: n.properties.get("main_claim") or len(nodes) + 1)
+        return [
+            {"id": n.id, "type": n.type.value, "title": n.title, "description": n.description,
+             "main_claim": n.properties.get("main_claim"), "origin": n.properties.get("origin"),
+             "evidence": n.properties.get("evidence", []),
+             "numbers": n.properties.get("numbers", [])}
+            for n in nodes
+        ]
+    
     def get_concepts(self) -> List[Dict]:
         """Get all concepts extracted from the paper."""
         return [
@@ -288,7 +319,8 @@ class PaperMindGraph:
     def get_figures(self) -> List[Dict]:
         """Get all figures in the paper."""
         return [
-            {"id": f.id, "label": f.label, "caption": f.caption, "page": f.page}
+            {"id": f.id, "label": f.label, "caption": f.caption, "page": f.page,
+             "image_path": f.image_path}
             for f in self.graph.figures
         ]
     
@@ -490,7 +522,8 @@ def main():
     import argparse
     
     parser = argparse.ArgumentParser(
-        description="Paper Mind Graph - Create knowledge graphs from research papers"
+        description="Paper Mind Graph - Create knowledge graphs from research papers",
+        epilog="Set the PMG_API_KEY environment variable if the model needs a key."
     )
     parser.add_argument("paper", help="Paper URL or path")
     parser.add_argument("--output", "-o", help="Output directory")
@@ -498,6 +531,8 @@ def main():
                        default="all", help="Export format")
     parser.add_argument("--api-base", default="http://10.127.30.115:11434")
     parser.add_argument("--model", default="ollama_chat/qwen3-coder:30b")
+    parser.add_argument("--reasoning-effort", choices=["low", "medium", "high"],
+                       help="How long a thinking model may think (low is fastest)")
     parser.add_argument("--quiet", "-q", action="store_true", help="Quiet mode")
     
     args = parser.parse_args()
@@ -505,7 +540,9 @@ def main():
     # Create config
     config = Config(
         api_base=args.api_base,
-        model_id=args.model
+        model_id=args.model,
+        api_key=os.getenv("PMG_API_KEY"),
+        reasoning_effort=args.reasoning_effort
     )
     
     # Create mind graph
@@ -516,6 +553,7 @@ def main():
         if args.format == "all":
             pmg.export_all(args.output)
         else:
+            Path(args.output).mkdir(parents=True, exist_ok=True)
             output_path = f"{args.output}/paper.{args.format}"
             pmg.export(args.format, output_path)
             print(f"Exported to {output_path}")

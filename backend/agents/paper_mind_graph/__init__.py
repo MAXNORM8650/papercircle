@@ -3,7 +3,8 @@ Paper Mind Graph
 ================
 Build knowledge graphs from research papers.
 
-Create mind maps of concepts, methods, experiments, and their relationships.
+Map a paper's question, claims, evidence, methods and concepts, each backed by a
+quote from the paper.
 Ask questions, verify coverage, and export to multiple formats.
 
 Quick Start:
@@ -51,10 +52,7 @@ from .ingestion import (
 
 from .graph_builder import (
     GraphBuilder,
-    ConceptExtractor,
-    MethodExtractor,
-    ExperimentExtractor,
-    LinkageAgent,
+    GraphBuildError,
     build_mind_graph,
 )
 
@@ -89,7 +87,7 @@ from .export import (
     export_to_html,
 )
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __author__ = "Paper Mind Graph Team"
 
 __all__ = [
@@ -122,10 +120,7 @@ __all__ = [
     
     # Graph Building
     "GraphBuilder",
-    "ConceptExtractor",
-    "MethodExtractor",
-    "ExperimentExtractor",
-    "LinkageAgent",
+    "GraphBuildError",
     "build_mind_graph",
     
     # Verification

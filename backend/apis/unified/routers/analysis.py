@@ -6,9 +6,11 @@ Migrated from paper_analysis_api.py
 """
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import json
+import re
 import time
 import sys
 import shutil
@@ -827,6 +829,17 @@ async def analyze_session(request: AnalyzeSessionRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@router.get("/figure/{graph_id}/{figure_id}")
+async def get_figure_image(graph_id: str, figure_id: str):
+    """Get the picture of a figure, cut out of the PDF when the paper was analyzed."""
+    if not re.fullmatch(r"[\w-]+", graph_id) or not re.fullmatch(r"[\w-]+", figure_id):
+        raise HTTPException(status_code=404, detail="Figure not found")
+    cache_dir = Path(get_default_llm_config().cache_dir)
+    image = cache_dir / "figures" / graph_id / f"{figure_id}.png"
+    if not image.is_file():
+        raise HTTPException(status_code=404, detail="Figure not found")
+    return FileResponse(image, media_type="image/png")
 
 # =============================================================================
 # Catch-all route — MUST be last to avoid swallowing specific routes

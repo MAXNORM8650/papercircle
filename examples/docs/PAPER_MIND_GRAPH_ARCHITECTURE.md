@@ -3,6 +3,8 @@
 
 ---
 
+> **Version 2:** the four extractor agents were replaced by one claim-centred builder. The Graph Construction section below is current. Diagrams, sample output and counts elsewhere on this page show version 1; see `backend/agents/paper_mind_graph/README.md` for current use.
+
 ## 🎯 Overview
 
 **Paper Mind Graph** is a multi-agent system that automatically constructs **knowledge graphs** (mind maps) from research papers. It extracts concepts, methods, experiments, and their relationships, enabling:
@@ -168,7 +170,7 @@ class GraphNode:
     # Special fields
     label: str                   # "Figure 3", "Table 1"
     caption: str                 # For figures/tables
-    image_path: str              # Path to figure image
+    image_path: str              # Figure image, relative to cache_dir
     latex: str                   # For equations
 
     # Verification
@@ -267,176 +269,17 @@ Paper: "Attention Is All You Need"
 
 ---
 
-## 🔬 Multi-Agent Graph Construction
+## 🔬 Graph Construction (graph_builder.py)
 
-### Agent Architecture (graph_builder.py)
+`GraphBuilder` reads the paper in windows of whole paragraphs. All model answers are JSON that follows a fixed schema.
 
-```
-GraphBuilder (Orchestrator)
-    ├── ConceptExtractor (Agent 1)
-    ├── MethodExtractor (Agent 2)
-    ├── ExperimentExtractor (Agent 3)
-    └── LinkageAgent (Agent 4)
-```
+1. **Read each part.** The model lists claims, results, methods, experiments, datasets, concepts, limitations and future work. Every item needs a quote.
+2. **Check the quotes.** `evidence.py` looks each quote up in the paper. Items whose quote is not there are dropped and listed in `graph.build_report`.
+3. **Combine.** Repeated points are merged. The model names the research question and the main claims.
+4. **Link.** The model links items with `supports`, `causes`, `contradicts`, `limits`, `uses_method` and similar edges. Links that make no sense for the two item types are dropped.
+5. **Attach figures, tables and equations** to the items that mention them.
 
-### Agent 1: ConceptExtractor
-
-**Purpose:** Extract key concepts and definitions
-
-**Prompts:**
-```
-You are an expert at extracting key concepts from research papers.
-
-For each text chunk, identify the main CONCEPTS being defined or discussed.
-
-A concept is:
-- A key idea, definition, or term
-- A theoretical framework or paradigm
-- A named technique or approach
-- A specific phenomenon or effect
-
-Output JSON with: name, description, type, importance
-```
-
-**Process:**
-1. Receives text chunks from ingestion
-2. Runs LLM (CodeAgent) to identify concepts
-3. Creates CONCEPT nodes with:
-   - Name (short, 2-5 words)
-   - Description (1-2 sentences)
-   - Type: "definition", "technique", "theory", "phenomenon"
-   - Importance: "core", "supporting", "background"
-
-**Example Output:**
-```json
-{
-  "concepts": [
-    {
-      "name": "Attention Mechanism",
-      "description": "A neural network component that computes weighted sums of values based on query-key similarities.",
-      "type": "technique",
-      "importance": "core"
-    }
-  ]
-}
-```
-
----
-
-### Agent 2: MethodExtractor
-
-**Purpose:** Extract methods, algorithms, and techniques
-
-**Prompts:**
-```
-You are an expert at identifying methods, algorithms, and techniques.
-
-For each text, identify:
-- Proposed methods/algorithms
-- Baseline methods mentioned
-- Techniques used in the approach
-
-Output JSON with: name, description, category, key_steps
-```
-
-**Process:**
-1. Identifies methods in chunks
-2. Creates METHOD nodes with:
-   - Name (as it appears in paper)
-   - Description (what it does)
-   - Category: "proposed", "baseline", "component"
-   - Key steps (if described)
-
-**Example Output:**
-```json
-{
-  "methods": [
-    {
-      "name": "Transformer",
-      "description": "Attention-based encoder-decoder architecture without recurrence.",
-      "category": "proposed",
-      "key_steps": [
-        "Input embedding",
-        "Multi-head attention",
-        "Feed-forward network",
-        "Output projection"
-      ]
-    }
-  ]
-}
-```
-
----
-
-### Agent 3: ExperimentExtractor
-
-**Purpose:** Extract experimental setups, datasets, and results
-
-**Process:**
-1. Identifies experimental details
-2. Creates nodes:
-   - EXPERIMENT (experimental setup)
-   - DATASET (datasets used)
-   - RESULT (key findings)
-   - TASK (evaluation tasks)
-
-**Example Output:**
-```json
-{
-  "experiments": [
-    {
-      "name": "WMT 2014 EN-DE Translation",
-      "setup": "Trained on 4.5M sentence pairs with BPE tokenization",
-      "datasets": ["WMT 2014 EN-DE"],
-      "metrics": ["BLEU"],
-      "key_results": ["28.4 BLEU, new SOTA"]
-    }
-  ],
-  "datasets": [
-    {
-      "name": "WMT 2014 EN-DE",
-      "description": "English-German machine translation benchmark"
-    }
-  ]
-}
-```
-
----
-
-### Agent 4: LinkageAgent
-
-**Purpose:** Create semantic edges between nodes
-
-**Process:**
-1. Analyzes all extracted nodes
-2. Identifies relationships:
-   - DEPENDS_ON: Concept A requires understanding Concept B
-   - USES_METHOD: Experiment uses a specific method
-   - EXTENDS: Method extends another method
-   - ILLUSTRATED_BY: Concept explained by a figure
-   - COMPARES_TO: Method compared to baseline
-3. Creates edges with confidence scores
-
-**Example:**
-```python
-# Linking a method to a figure
-create_edge(
-    source_id="method_transformer",
-    target_id="figure_2",
-    type=EdgeType.ILLUSTRATED_BY,
-    reason="Figure 2 shows the Transformer architecture",
-    confidence=0.95
-)
-
-# Linking concept dependency
-create_edge(
-    source_id="concept_multihead_attention",
-    target_id="concept_scaled_dot_product",
-    type=EdgeType.DEPENDS_ON,
-    reason="Multi-head attention uses scaled dot-product as its core operation",
-    confidence=0.98
-)
-```
+If the paper cannot be read or no main claims can be found, `GraphBuildError` is raised. Smaller problems are recorded in `graph.build_report["errors"]` and shown by the coverage check.
 
 ---
 

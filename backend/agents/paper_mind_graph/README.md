@@ -47,6 +47,11 @@ print(answer)
 location = pmg.locate("attention mechanism")
 print(f"Found on pages: {location['locations'][0]['pages']}")
 
+# Get the argument: the question and the claims that answer it, with quotes
+print(pmg.get_question())
+for claim in pmg.get_claims(main_only=True):
+    print(claim["title"], claim["evidence"])
+
 # Get extracted concepts
 concepts = pmg.get_concepts()
 for c in concepts[:5]:
@@ -62,28 +67,26 @@ pmg.export("mermaid-flowchart", "concepts.mermaid")
 pmg.export("html", "interactive_graph.html")
 ```
 
-## 🏗️ Architecture
+## 🏗️ How it works
 
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                            Paper Mind Graph                               │
-├──────────────────────────────────────────────────────────────────────────┤
-│                                                                          │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐    ┌───────────┐ │
-│  │  INGESTION  │───▶│   CHUNKING  │───▶│   GRAPH     │───▶│  Q&A /    │ │
-│  │             │    │             │    │   BUILDER   │    │  EXPORT   │ │
-│  └─────────────┘    └─────────────┘    └─────────────┘    └───────────┘ │
-│        │                  │                  │                   │      │
-│        ▼                  ▼                  ▼                   ▼      │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐    ┌───────────┐ │
-│  │ • PDF Parse │    │ • Paragraph │    │ • Concepts  │    │ • RAG     │ │
-│  │ • Sections  │    │ • Figures   │    │ • Methods   │    │ • Locate  │ │
-│  │ • Figures   │    │ • Tables    │    │ • Expmnts   │    │ • Export  │ │
-│  │ • Tables    │    │ • Equations │    │ • Links     │    │ • Verify  │ │
-│  └─────────────┘    └─────────────┘    └─────────────┘    └───────────┘ │
-│                                                                          │
-└──────────────────────────────────────────────────────────────────────────┘
-```
+1. **Parse** (`ingestion.py`) - reads the PDF's layout: title, abstract, sections with their
+   levels and pages, one caption per figure and table, table cells, numbered equations.
+   Each figure's picture, plots drawn as vectors included, is cut out of its page and saved as
+   `<cache_dir>/figures/<paper_id>/<figure id>.png`. `image_path` is relative to `cache_dir` and
+   is `None` when no picture was found. The model does not look at the pictures. If the cache
+   folder is cleared, the paper has to be analyzed again to get them back.
+2. **Read** (`graph_builder.py`) - the model reads the whole paper piece by piece and lists what
+   each piece says, with a quote for every item.
+3. **Check** (`evidence.py`) - code looks up every quote in the paper. Items without one are
+   dropped, and so are numbers that are not in the quote. The graph stores the paper's own
+   wording and its page.
+4. **Combine** - repeated points are merged, and the model names the research question and the
+   main claims that answer it.
+5. **Link** - the model connects claims, causes, evidence and limits. Code connects them to the
+   figures, tables and equations their sentences refer to.
+
+`graph.build_report` records what was read, dropped, and could not be read. If most of the paper
+cannot be read, building fails with a `GraphBuildError` that says why.
 
 ## 📊 Graph Schema
 
@@ -92,15 +95,25 @@ pmg.export("html", "interactive_graph.html")
 | Type | Description | Example |
 |------|-------------|---------|
 | `paper` | Root node | "Attention Is All You Need" |
-| `section` | Paper section | "3.1 Attention Mechanism" |
-| `concept` | Key idea/definition | "Multi-Head Attention" |
-| `method` | Algorithm/technique | "Transformer Architecture" |
-| `experiment` | Experimental setup | "Machine Translation Evaluation" |
-| `figure` | Figure with caption | "Figure 2: Model Architecture" |
-| `table` | Table with caption | "Table 1: BLEU Scores" |
-| `equation` | Numbered equation | "Equation (1)" |
-| `dataset` | Dataset mentioned | "WMT 2014" |
-| `result` | Specific finding | "BLEU score of 28.4" |
+| `question` | What the paper sets out to answer | "Can attention replace recurrence?" |
+| `claim` | Something the authors argue or conclude | "Scaling keeps softmax gradients usable" |
+| `result` | Something they measured, with numbers | "The model reaches 28.4 BLEU" |
+| `limitation` | A weakness or assumption they admit | "Averaging lowers resolution" |
+| `future_work` | What they say should come next | "Apply it to images" |
+| `concept` | Idea needed to follow the argument | "Self-attention" |
+| `method` | Technique, model or procedure | "Multi-Head Attention" |
+| `experiment` | A test or comparison they ran | "English-to-German translation" |
+| `dataset` | Dataset or benchmark | "WMT 2014" |
+| `section`, `figure`, `table`, `equation` | Parts of the paper | "3.1 Attention" |
+
+Nodes taken from the text carry these `properties`:
+
+| Property | Meaning |
+|----------|---------|
+| `quote`, `evidence` | The paper's own sentences, each with page and section |
+| `numbers` | Values found in the quotes, with their meaning |
+| `origin` | `this_paper` or `prior_work` |
+| `main_claim` | 1, 2, 3... for the claims that answer the question |
 
 ### Edge Types
 
@@ -108,6 +121,12 @@ pmg.export("html", "interactive_graph.html")
 |------|---------|---------|
 | `has_section` | Paper → Section | Paper → Introduction |
 | `defines` | Section → Concept | Section 3 → "Attention" |
+| `states` | Section → Claim or result | Section 5 → "28.4 BLEU" |
+| `answers` | Main claim → Question | Claim 1 → Question |
+| `supports` | Evidence → Claim | Result → Claim |
+| `causes` | Cause → Effect (a mechanism) | Large values → Small gradients |
+| `contradicts` | Finding → Claim it speaks against | Result → Claim |
+| `limits` | Limitation → Claim | Assumption → Claim |
 | `proposes` | Paper → Method | Paper → "Transformer" |
 | `uses_method` | Experiment → Method | MT Eval → Transformer |
 | `illustrated_by` | Concept → Figure | Architecture → Figure 1 |
@@ -127,6 +146,7 @@ config = Config(
     api_base="http://localhost:11434",
     model_id="ollama_chat/qwen3-coder:30b",
     num_ctx=8192,
+    # reasoning_effort="low",  # for models that think before they answer
     
     # Processing
     cache_dir="./cache",
@@ -241,11 +261,11 @@ pmg2 = PaperMindGraph.load("paper_graph.json")
 - `IngestionPipeline` - Complete ingestion workflow
 
 ### `graph_builder.py` - LLM Extraction
-- `ConceptExtractor` - Extract key concepts
-- `MethodExtractor` - Extract methods/algorithms
-- `ExperimentExtractor` - Extract experiments
-- `LinkageAgent` - Link figures/tables to concepts
-- `GraphBuilder` - Orchestrate extraction
+- `GraphBuilder` - Read, check, combine and link
+- `GraphBuildError` - Raised when the paper cannot be read
+
+### `evidence.py` - Quote Checking
+- `SourceIndex` - Finds a quote in the paper, with its page and section
 
 ### `verification.py` - Coverage & Verification
 - `CoverageChecker` - Check graph completeness
@@ -284,15 +304,15 @@ sentence-transformers>=2.2.0  # optional, for better embeddings
 ```mermaid
 mindmap
   root((Paper Title))
-    Introduction
-      Background
-      Motivation
+    First main claim
+      Result that supports it
+      Limitation
+    Second main claim
+      Its cause
     Methods
-      Architecture
-      Training
-    Experiments
-      Datasets
-      Results
+      Proposed method
+    Concepts
+      Key concept
 ```
 
 ### Coverage Report
@@ -305,11 +325,11 @@ mindmap
 |----------|----------|
 | Figures | 4/5 |
 | Tables | 3/3 |
-| Sections with Concepts | 8/10 |
+| Sections | 8/10 |
 
 ## ⚠️ Warnings
-- Figure 5 has no linked concepts
-- Section 4.3 has no extracted concepts
+
+- 4 of 118 extracted items were left out because the paper does not contain their quote
 ```
 
 ## 🤝 Contributing
